@@ -83,6 +83,28 @@ def apply_morphology(mask):
 # A* Path Planner
 # ================================
 
+def find_best_start(mask):
+    """
+    Finds a viable start anywhere in the bottom-most reachable dirt region.
+    mask should be binary: 1 = viable/traversable, 0 = blocked.
+    """
+
+    h, w = mask.shape
+    center = w // 2
+
+    # Search from bottom upward
+    for r in range(h - 1, -1, -1):
+
+        cols = np.where(mask[r, :] == 1)[0]
+
+        if len(cols) > 0:
+            # Pick the viable pixel closest to image center
+            best_col = cols[np.argmin(np.abs(cols - center))]
+            return (r, best_col)
+
+    return None
+
+
 def astar(cost, start, goal):
 # Pathing calculation
     h, w = cost.shape
@@ -186,9 +208,10 @@ def find_furthest_reachable(traversabilityImage, start):
 
 dataset = "ChiliData"
 modelset = "ChiliData"
+model = "DeeplabV3"
 
 modelSavesPath = "C:/Python/PyTorchSegmentation/ModelSaves/"
-segmentationsPath = "C:/Python/PyTorchSegmentation/Segmentations/"
+segmentationsPath = "C:/Python/PyTorchSegmentation/Segmentations/ChiliVid1/"
 
 preFolder = os.path.join(segmentationsPath,"pre")
 morphFolder = os.path.join(segmentationsPath,"morph")
@@ -218,7 +241,7 @@ resizeTransform = transforms.Compose([
 
 # path definitions for image and model locations
 
-datasetPath = "C:/Python/PyTorchSegmentation/ChiliData/Video 1/"
+datasetPath = "C:/Python/PyTorchSegmentation/ChiliData/video 1/"
 numClasses = 4
 
 testDataset = ChiliData(
@@ -244,9 +267,9 @@ segmentationModel.classifier = DeepLabHead(2048, numClasses)
 segmentationModel.load_state_dict(
     torch.load(
         modelSavesPath +
-        "DeeplabV3" +
+        model +
         modelset +
-        "-0-0.963252067565918.pth",
+        "-trained",
         map_location=device
     )
 )
@@ -260,10 +283,11 @@ segmentationModel.to(device)
 # ================================
 
 color_table = np.array([
-    [51,221,255],
-    [33,160,75],
-    [102,255,102],
-    [144,107,40]
+    (51, 221, 255),  # Sky
+    (33, 160, 75),  # Tree
+    (102, 255, 102),  # Chili
+    (144, 107, 40)  # dirt
+
 ], dtype=np.uint8)
 
 
@@ -306,6 +330,17 @@ totalNumPaths = 0
 overallStart = time.time()
 imagesTested = 0
 
+# ================================
+# Per-image Metrics
+# ================================
+
+PreIoU = []
+MorphIoU = []
+RuntimePerImage = []
+PathLengthPerImage = []
+PathTimePerImage = []
+
+PerClassIoU = [[] for _ in range(numClasses)]
 
 # ================================
 # Evaluation Loop
@@ -366,6 +401,46 @@ for i,(testBatch,targetBatch) in enumerate(testLoader):
         morphIntersectionCounts[c]+=torch.count_nonzero(inter)
         morphUnionCounts[c]+=torch.count_nonzero(union)
 
+    # ---------- Per-image IoU ----------
+
+    imageRawIntersection = torch.zeros(numClasses)
+    imageRawUnion = torch.zeros(numClasses)
+
+    imageMorphIntersection = torch.zeros(numClasses)
+    imageMorphUnion = torch.zeros(numClasses)
+
+    for c in range(numClasses):
+        targetMask = (target == c)
+
+        rawPred = (prediction == c)
+        morphPred = (morphMaskTensor == c)
+
+        imageRawIntersection[c] = torch.logical_and(targetMask, rawPred).sum()
+        imageRawUnion[c] = torch.logical_or(targetMask, rawPred).sum()
+
+        imageMorphIntersection[c] = torch.logical_and(targetMask, morphPred).sum()
+        imageMorphUnion[c] = torch.logical_or(targetMask, morphPred).sum()
+
+    rawIoUImage = (
+            imageRawIntersection.sum() /
+            imageRawUnion.sum()
+    ).item()
+
+    morphIoUImage = (
+            imageMorphIntersection.sum() /
+            imageMorphUnion.sum()
+    ).item()
+
+    classIoUs = []
+
+    for c in range(numClasses):
+        if imageMorphUnion[c] > 0:
+            classIoUs.append(
+                (imageMorphIntersection[c] /
+                 imageMorphUnion[c]).item()
+            )
+        else:
+            classIoUs.append(np.nan)
 
     # TRAVERSABILITY
     segRGB=cv2.cvtColor(morphMask.astype(np.uint8),cv2.COLOR_GRAY2RGB)
@@ -388,13 +463,14 @@ for i,(testBatch,targetBatch) in enumerate(testLoader):
     center=w//2
 
     # TEMP START (for reachability flood fill)
-    temp_start=None
-    for r in range(h-1,-1,-1):
-        if traversabilityImage[r,center]==1:
-            temp_start=(r,center)
-            break
+    temp_start = find_best_start(traversabilityImage)
 
     if temp_start is None:
+        print(filename, "No viable start.")
+        continue
+
+    if temp_start is None:
+        print(filename, "No reachable start.")
         continue
 
     # FLOOD FILL TO FIND CONNECTED REGION
@@ -434,13 +510,10 @@ for i,(testBatch,targetBatch) in enumerate(testLoader):
     # START (NOW USING SAFE REGION)
     # =========================
 
-    start=None
-    for r in range(h-1,-1,-1):
-        if viableMask[r,center]==1:
-            start=(r,center)
-            break
+    start = find_best_start(viableMask)
 
     if start is None:
+        print(filename, "No viable start.")
         continue
 
 
@@ -465,8 +538,9 @@ for i,(testBatch,targetBatch) in enumerate(testLoader):
     pathingStart=time.time()
     path=astar(costMap,start,goal)
     individualPathTime=time.time()-pathingStart
-
-
+    totalNumPaths +=1
+    cumulativePathingCalculationTime += individualPathTime
+    totalPathLength += len(path)
     # =========================
     # VISUALIZATION
     # =========================
@@ -503,28 +577,42 @@ for i,(testBatch,targetBatch) in enumerate(testLoader):
     # ================================
     # Final Metrics
     # ================================
-
+    individualTime = time.time() - individualStart
     rawClassIoU = rawIntersectionCounts / rawUnionCounts
     morphClassIoU = morphIntersectionCounts / morphUnionCounts
 
     rawIoU = torch.sum(rawIntersectionCounts) / torch.sum(rawUnionCounts)
     morphIoU = torch.sum(morphIntersectionCounts) / torch.sum(morphUnionCounts)
+    print_flag = False
+    if print_flag:
+        print("\nRaw IoU per class:", rawClassIoU.tolist())
+        print("Morph IoU per class:", morphClassIoU.tolist())
 
-    print("\nRaw IoU per class:", rawClassIoU.tolist())
-    print("Morph IoU per class:", morphClassIoU.tolist())
+        print("\nRaw Overall IoU:", rawIoU.item())
+        print("Morphology Overall IoU:", morphIoU.item())
 
-    print("\nRaw Overall IoU:", rawIoU.item())
-    print("Morphology Overall IoU:", morphIoU.item())
+        print("Improvement:", (morphIoU - rawIoU).item())
 
-    print("Improvement:", (morphIoU - rawIoU).item())
 
-    individualTime=time.time()-individualStart
 
-    print("Image:",filename)
-    print("Path Length:",len(path))
-    print("Path Time:",individualPathTime)
-    print("Total Image Time:",individualTime)
-    print()
+        print("Image:",filename)
+        print("Path Length:",len(path))
+        print("Path Time:",individualPathTime)
+        print("Total Image Time:",individualTime)
+        print()
+
+    # ================================
+    # Store per-image metrics
+    # ================================
+    RuntimePerImage.append(individualTime)
+    PreIoU.append(rawIoUImage)
+    MorphIoU.append(morphIoUImage)
+
+    PathLengthPerImage.append(len(path))
+    PathTimePerImage.append(individualPathTime)
+
+    for c in range(numClasses):
+        PerClassIoU[c].append(classIoUs[c])
 
     imagesTested+=1
 
@@ -576,3 +664,67 @@ print("Average Path Time per Image:", AvgPathTimePerImage)
 
 print("Average Path Length:", AvgPathLength)
 print("Images Processed:", imagesTested)
+
+
+# Metric Plots
+# ---------------- PLOTTING ---------------- #
+# print(PreIoU)
+# print(MorphIoU)
+# print(RuntimePerImage)
+# print(PathLengthPerImage)
+x = np.arange(len(PreIoU))
+
+dataset_iou = torch.sum(rawIntersectionCounts) / torch.sum(rawUnionCounts)
+print("Dataset IoU:", dataset_iou.item())
+
+plt.figure(figsize=(12, 12))
+
+# 1. Pre IoU
+fig,(ax1, ax2, ax3, ax4) = plt.subplot(4, 1, 1)
+plt.plot(x, PreIoU)
+for x, y in zip(x, PreIoU):
+    ax1.text(x, y + 0.5, str(y), ha='center', va='bottom') # Labels above points
+plt.title("Pre IoU per Image")
+plt.xlabel("Image Number")
+plt.ylabel("IoU")
+
+
+
+# 2. Post IoU
+plt.subplot(4, 1, 2)
+plt.plot(x, MorphIoU)
+plt.title("Post Morph IoU per Image")
+plt.xlabel("Image Number")
+plt.ylabel("IoU")
+
+
+# 3. Path Length
+plt.subplot(4, 1, 3)
+plt.plot(x, PathLengthPerImage)
+plt.title("Path Length per Image")
+plt.xlabel("Image Number")
+plt.ylabel("Pixels")
+
+
+# 4. Runtime
+plt.subplot(4, 1, 4)
+plt.plot(x, RuntimePerImage)
+plt.title("Runtime per Image")
+plt.xlabel("Image Number")
+plt.ylabel("Seconds")
+plt.tight_layout()
+plt.savefig("DatasetMetrics.png", dpi=300, bbox_inches="tight")
+plt.show()
+
+print("\n=== PER CLASS IoU ===")
+
+class_means = []
+
+for c in range(numClasses):
+    avg = np.mean(PerClassIoU[c])
+    class_means.append(avg)
+    print(f"Class {c}: {avg:.3f}")
+
+worst_class = np.argmin(class_means)
+print(f"\nWorst performing class: {worst_class}")
+
